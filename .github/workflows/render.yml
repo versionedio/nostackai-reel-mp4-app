@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       video_id:
-        description: Reeldesk video id (leave empty to render every queued video)
+        description: Reeldesk video id, or its board label like VID-CVIMUN (empty renders every queued video)
         required: false
         type: string
       force:

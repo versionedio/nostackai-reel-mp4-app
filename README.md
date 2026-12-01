@@ -16,7 +16,7 @@ video's note names the beat.
 | Reeldesk's **Render video** button | The video is marked `render_status: queued`; a nostackai automation runs this workflow for it |
 | Moving a card to **Ready for preview** | Same as the button |
 | The schedule (every 30 minutes) | Renders any video still queued after 10 minutes (a run that never started) |
-| By hand | Actions → **Render video** → Run workflow, with a video id or empty for the whole queue |
+| By hand | Actions → **Render video** → Run workflow, with a video id or its board label (`VID-CVIMUN`), or empty for the whole queue |
 
 For each video the job:
 1. signs in to Reeldesk as the render user;
@@ -41,10 +41,11 @@ In the Reeldesk org this is the `renderer` policy:
 | Video files | `getvideo_files`, `listvideo_files`, `createvideo_files`, `updatevideo_files` |
 | Notes | `createvideo_notes` |
 | Upload | `getuploadurl` |
+| Remove its own old renders | `deletecontent` |
 
-It needs nothing else: no playlists, no deletes, no user management. The previous mp4 of a
-re-rendered format is replaced on its `video_files` row; removing the old upload itself is attempted
-but needs content delete, which this policy does not grant, so it is skipped quietly.
+It needs nothing else: no playlists, no record deletes, no user management. The platform only lets
+an uploader delete its own uploads, so `deletecontent` reaches only this job's earlier renders. A
+re-render replaces the format's `video_files` row and removes the previous mp4.
 
 ### 2. Repository secrets
 

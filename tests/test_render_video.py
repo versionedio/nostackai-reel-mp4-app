@@ -130,6 +130,34 @@ class Queue(unittest.TestCase):
         self.assertTrue(rv.claim(stale, stale.video, force=False))
 
 
+class WhichVideo(unittest.TestCase):
+    class Board:
+        def __init__(self, ids):
+            self.ids = ids
+
+        def list_videos(self, **filters):
+            return [{"id": i} for i in self.ids]
+
+        def get_video(self, video_id):
+            raise ReeldeskError("GET /item/videos: not found (404). Check the id.")
+
+    def test_a_board_label_resolves_to_its_video(self):
+        board = self.Board(["cvimunlmh4p8", "zzz111"])
+        self.assertEqual(rv.resolve_video_id(board, "VID-CVIMUN"), "cvimunlmh4p8")
+        self.assertEqual(rv.resolve_video_id(board, "vid-cvimun"), "cvimunlmh4p8")
+        self.assertEqual(rv.resolve_video_id(board, "cvimunlmh4p8"), "cvimunlmh4p8")
+
+    def test_an_unknown_or_ambiguous_label_is_refused(self):
+        with self.assertRaises(rv.RenderError):
+            rv.resolve_video_id(self.Board(["abc"]), "VID-CVIMUN")
+        with self.assertRaises(rv.RenderError):
+            rv.resolve_video_id(self.Board(["cvimun111", "cvimun222"]), "VID-CVIMUN")
+
+    def test_a_missing_video_fails_cleanly_without_writes(self):
+        board = self.Board(["cvimunlmh4p8"])
+        self.assertFalse(rv.render_video(board, "cvimunlmh4p8"))
+
+
 class RenderOne(unittest.TestCase):
     def fake(self, transcript, audio_names, video_rows=()):
         files = [{"kind": "transcript", "name": "transcript.json", "cdn_url": "t"},

@@ -104,8 +104,10 @@ class Reeldesk:
         route = "/".join(path.split("?")[0].split("/")[:3])  # e.g. /update/videos, never the id
         if res.status_code == 403:
             raise ReeldeskError(f"The render user's access policy does not allow {method} {route}.")
+        if res.status_code == 404:
+            raise ReeldeskError(f"{method} {route}: not found (404). Check the id.")
         if not 200 <= res.status_code < 300:
-            raise ReeldeskError(f"{method} {route} failed ({res.status_code}).")
+            raise ReeldeskError(f"{method} {route} failed ({refusal(res)}).")
         return res.json() if res.content else {}
 
     def get_video(self, video_id: str) -> dict:

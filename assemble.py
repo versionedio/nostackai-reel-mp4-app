@@ -192,6 +192,19 @@ DEFAULT_PAN_SPEED_FRACTION = 0.14
 # rather than a flat lateral slide at a fixed size. 1.0 would mean no growth at all.
 PAN_ZOOM_OUT_FACTOR = 1.3
 
+# Below this, _compose_kenburns_pan_source's own shrink-to-fit (see its docstring's "reveal less
+# than the ideal, never distort" tradeoff) crushes a pan's real sweep distance down far enough that
+# the animation reads as frozen/broken rather than a modest, still-legible pan. Provably exact in
+# the worst case: whenever the pan's fixed axis is already pinned to the screenshot's own full
+# dimension (crop_h_i == shot_h for an x-pan, or crop_w_i == shot_w for a y-pan — the common case
+# that's *why* the highlight overflowed into a pan in the first place), the height/width-bound
+# shrink forces the shrunk box back down to exactly crop_w_i:crop_h_i, i.e. the start window IS the
+# entire source image and there is zero room left to slide or zoom into — confirmed live via a
+# before/after pixel diff (max channel delta 5/255) on a beat whose shrink came out to 0.745.
+# Below this floor, plan_beat_segments falls back to a static hold (compute_focus_crop's own
+# best-effort centered crop) instead of attempting a pan that provably can't move.
+MIN_PAN_SHRINK_TO_ATTEMPT = 0.85
+
 # A short narration line (e.g. a "pause and look" beat with no click) can produce only ~1.5-2s of
 # audio — too quick for the push-in to read as a deliberate look, more like a blip, and too quick
 # to actually register what's being highlighted before the beat moves on. Floor every beat's
@@ -843,6 +856,69 @@ def _compose_static_frame(
     return True
 
 
+def _pan_source_geometry(
+    shot_size: tuple[int, int], axis: str, crop_w_i: int, crop_h_i: int,
+    start: float, end: float, fixed_origin: float, zoom_out_factor: float,
+) -> tuple[float, float, float, float, float, float, float, float]:
+    """The pure box-sizing math behind _compose_kenburns_pan_source — split out so a pre-check
+    (_pan_would_collapse) can ask "how much would this pan's own sweep get shrunk to fit the
+    screenshot" without composing any pixels, using exactly the same math the real render uses
+    rather than a parallel approximation that could drift out of sync with it.
+
+    Returns (box_x0, box_x1, box_y0, box_y1, shrink, move_center0, move_center1, fix_center): the
+    aspect-corrected bounding box *before* the shrink-to-fit and edge-shift steps, the shrink factor
+    needed to fit it in the screenshot (1.0 = no shrink needed), and the window centers the caller
+    needs afterward to place the start/end crop centers in the composed PNG's local pixel space."""
+    shot_w, shot_h = shot_size
+    move_size, fixed_size = (crop_w_i, crop_h_i) if axis == "x" else (crop_h_i, crop_w_i)
+
+    move_center0 = start + move_size / 2
+    move_center1 = end + move_size / 2
+    fix_center = fixed_origin + fixed_size / 2
+    move_size1 = move_size * zoom_out_factor
+    fixed_size1 = fixed_size * zoom_out_factor
+
+    move_lo = min(move_center0 - move_size / 2, move_center1 - move_size1 / 2)
+    move_hi = max(move_center0 + move_size / 2, move_center1 + move_size1 / 2)
+    fix_lo = min(fix_center - fixed_size / 2, fix_center - fixed_size1 / 2)
+    fix_hi = max(fix_center + fixed_size / 2, fix_center + fixed_size1 / 2)
+
+    if axis == "x":
+        box_x0, box_x1, box_y0, box_y1 = move_lo, move_hi, fix_lo, fix_hi
+    else:
+        box_x0, box_x1, box_y0, box_y1 = fix_lo, fix_hi, move_lo, move_hi
+    box_w, box_h = box_x1 - box_x0, box_y1 - box_y0
+
+    # Force the pan-source's own aspect to exactly crop_w_i:crop_h_i (see _compose_kenburns_pan_
+    # source's docstring) by padding the shorter side, centered — computed on the *unclamped* box;
+    # clamping first can cut the padded side back down at a screenshot edge.
+    target_ratio = crop_w_i / crop_h_i
+    if box_w / box_h > target_ratio:
+        pad = (box_w / target_ratio - box_h) / 2
+        box_y0, box_y1 = box_y0 - pad, box_y1 + pad
+        box_h = box_y1 - box_y0
+    else:
+        pad = (box_h * target_ratio - box_w) / 2
+        box_x0, box_x1 = box_x0 - pad, box_x1 + pad
+        box_w = box_x1 - box_x0
+
+    shrink = min(1.0, shot_w / box_w, shot_h / box_h)
+    return box_x0, box_x1, box_y0, box_y1, shrink, move_center0, move_center1, fix_center
+
+
+def _pan_would_collapse(
+    shot_size: tuple[int, int], axis: str, crop_w_i: int, crop_h_i: int,
+    start: float, end: float, fixed_origin: float, zoom_out_factor: float,
+) -> bool:
+    """True when rendering this pan (at the zoom-out factor it will actually render with) would
+    need MIN_PAN_SHRINK_TO_ATTEMPT or worse — i.e. the sweep/zoom-out this pan promises would be
+    crushed down far enough to read as frozen rather than panning. See MIN_PAN_SHRINK_TO_ATTEMPT."""
+    _, _, _, _, shrink, _, _, _ = _pan_source_geometry(
+        shot_size, axis, crop_w_i, crop_h_i, start, end, fixed_origin, zoom_out_factor,
+    )
+    return shrink < MIN_PAN_SHRINK_TO_ATTEMPT
+
+
 def _compose_kenburns_pan_source(
     shot: Image.Image, canvas_width: int, content_height: int, axis: str,
     crop_w_i: int, crop_h_i: int, start: float, end: float, fixed_origin: float,
@@ -865,42 +941,10 @@ def _compose_kenburns_pan_source(
     axis=="y", cx0==cx1 unless axis=="x" — the fixed axis's center never moves); and the start
     window's own size scaled into that same local space."""
     shot_w, shot_h = shot.size
-    move_size, fixed_size = (crop_w_i, crop_h_i) if axis == "x" else (crop_h_i, crop_w_i)
-
-    move_center0 = start + move_size / 2
-    move_center1 = end + move_size / 2
-    fix_center = fixed_origin + fixed_size / 2
-    move_size1 = move_size * zoom_out_factor
-    fixed_size1 = fixed_size * zoom_out_factor
-
-    move_lo = min(move_center0 - move_size / 2, move_center1 - move_size1 / 2)
-    move_hi = max(move_center0 + move_size / 2, move_center1 + move_size1 / 2)
-    fix_lo = min(fix_center - fixed_size / 2, fix_center - fixed_size1 / 2)
-    fix_hi = max(fix_center + fixed_size / 2, fix_center + fixed_size1 / 2)
-
-    if axis == "x":
-        box_x0, box_x1, box_y0, box_y1 = move_lo, move_hi, fix_lo, fix_hi
-    else:
-        box_x0, box_x1, box_y0, box_y1 = fix_lo, fix_hi, move_lo, move_hi
+    box_x0, box_x1, box_y0, box_y1, shrink, move_center0, move_center1, fix_center = _pan_source_geometry(
+        shot.size, axis, crop_w_i, crop_h_i, start, end, fixed_origin, zoom_out_factor,
+    )
     box_w, box_h = box_x1 - box_x0, box_y1 - box_y0
-
-    # Force the pan-source's own aspect to exactly crop_w_i:crop_h_i (see docstring) by padding the
-    # shorter side, centered — a no-op whenever the natural bounding box already matches (the
-    # common case: an auto-computed crop_w_i:crop_h_i is already target_aspect). Computed on the
-    # *unclamped* box: clamping first (or naively re-clamping after padding, which the previous
-    # version of this function did) can cut the padded side back down at a screenshot edge —
-    # confirmed live on a crop whose height already equals the full screenshot height, where the
-    # silently-broken aspect made zoompan's single `zoom` value over-zoom one axis relative to the
-    # other, rendering a wildly wrong crop instead of a correct-but-more-modest zoom-out.
-    target_ratio = crop_w_i / crop_h_i
-    if box_w / box_h > target_ratio:
-        pad = (box_w / target_ratio - box_h) / 2
-        box_y0, box_y1 = box_y0 - pad, box_y1 + pad
-        box_h = box_y1 - box_y0
-    else:
-        pad = (box_h * target_ratio - box_w) / 2
-        box_x0, box_x1 = box_x0 - pad, box_x1 + pad
-        box_w = box_x1 - box_x0
 
     # If the aspect-correct box doesn't fit the screenshot, shrink it uniformly (about its own
     # center) rather than clamping each edge independently — clamping edges independently is
@@ -908,7 +952,8 @@ def _compose_kenburns_pan_source(
     # a more modest zoom-out/pan sweep than requested when content near a screenshot edge can't
     # supply the full amount (the same "reveal less than the ideal, never distort" trade-off
     # cap_pan_for_duration already makes for pan distance).
-    shrink = min(1.0, shot_w / box_w, shot_h / box_h)
+    # Only reached when shrink is still ≥ MIN_PAN_SHRINK_TO_ATTEMPT: plan_beat_segments already turned away
+    # anything worse via _pan_is_usable, so a modest shrink here is a real, still-legible pan, never a frozen one.
     if shrink < 1.0:
         cx, cy = (box_x0 + box_x1) / 2, (box_y0 + box_y1) / 2
         box_w, box_h = box_w * shrink, box_h * shrink
@@ -1031,6 +1076,15 @@ def resolve_group_pan_speed(group: list[dict], beat: dict) -> float:
     return group[0].get("panSpeed", 1.0)
 
 
+def _pan_is_usable(shot_size: tuple[int, int], pan: tuple) -> bool:
+    """Whether a computed pan spec is actually worth rendering as a pan — see
+    MIN_PAN_SHRINK_TO_ATTEMPT/_pan_would_collapse. Always checked at the real render-time zoom-out
+    factor (PAN_ZOOM_OUT_FACTOR), since that's what determines whether _compose_kenburns_pan_source
+    will need to crush the sweep down to fit."""
+    axis, crop_w_i, crop_h_i, start, end, fixed_origin = pan
+    return not _pan_would_collapse(shot_size, axis, crop_w_i, crop_h_i, start, end, fixed_origin, PAN_ZOOM_OUT_FACTOR)
+
+
 def _build_segment_for_group(shot: Image.Image, target_aspect: float, group: list[dict]) -> dict:
     """Build the (durationless) shape of the segment for one already-merge-tested group of
     highlights — its crop/pan framing, to be rendered at whatever length its own narration ends up
@@ -1050,7 +1104,7 @@ def _build_segment_for_group(shot: Image.Image, target_aspect: float, group: lis
                 shot.size, target_aspect, group[0],
                 fixed_size=(explicit["width"], explicit["height"]),
             )
-            if pan:
+            if pan and _pan_is_usable(shot.size, pan):
                 return {"kind": "pan", "pan": pan, "highlight": group[0]}
         x0, y0 = explicit["x"], explicit["y"]
         crop_rect = (x0, y0, x0 + explicit["width"], y0 + explicit["height"])
@@ -1058,7 +1112,7 @@ def _build_segment_for_group(shot: Image.Image, target_aspect: float, group: lis
 
     union = union_rect(group)
     pan = compute_focus_pan(shot.size, target_aspect, union) if len(group) == 1 else None
-    if pan:
+    if pan and _pan_is_usable(shot.size, pan):
         return {"kind": "pan", "pan": pan, "highlight": group[0]}
     crop_rect = compute_focus_crop(shot, target_aspect, union)
     return {"kind": "hold", "crop": crop_rect, "highlights": group}
