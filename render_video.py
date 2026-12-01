@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -168,11 +169,39 @@ def fail(rd: Reeldesk, video_id: str, message: str) -> None:
     rd.add_note(video_id, f"Render failed: {message}")
 
 
+# ── which video ──────────────────────────────────────────────────────────────────────────────────
+
+# The board shows a video as "VID-" + the first six characters of its id in capitals
+# (nostackai-reels app/src/utils/shotId.ts); that label is what people see and copy.
+BOARD_LABEL = re.compile(r"^VID-([A-Z0-9]{6})$", re.IGNORECASE)
+
+
+def board_label(video_id: str) -> str:
+    return "VID-" + video_id.replace("-", "")[:6].upper()
+
+
+def resolve_video_id(rd: Reeldesk, given: str) -> str:
+    """A record id as given, or the one video whose board label matches."""
+    if not BOARD_LABEL.match(given):
+        return check_id(given)
+    matches = [v["id"] for v in rd.list_videos() if board_label(v["id"]) == given.upper()]
+    if len(matches) != 1:
+        found = "no video" if not matches else f"{len(matches)} videos"
+        raise RenderError(f"{given.upper()} matches {found} on the board: pass the full video id instead.")
+    return matches[0]
+
+
 # ── coordinators ─────────────────────────────────────────────────────────────────────────────────
 
-def render_video(rd: Reeldesk, video_id: str, force: bool = False) -> bool:
-    print(f"Video {video_id}:")
-    video = rd.get_video(check_id(video_id))
+def render_video(rd: Reeldesk, given_id: str, force: bool = False) -> bool:
+    print(f"Video {given_id}:")
+    try:
+        video_id = resolve_video_id(rd, given_id)
+        video = rd.get_video(video_id)
+    except (RenderError, ReeldeskError) as err:
+        # Nothing to mark failed: the video could not be found or read.
+        print(f"  failed: {err}")
+        return False
     if not claim(rd, video, force):
         return True
     try:
