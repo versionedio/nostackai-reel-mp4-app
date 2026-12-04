@@ -1154,12 +1154,12 @@ def _place_crop_edge(wanted: float, keeps_focus: tuple[float, float] | None, las
 def _build_segment_for_group(
     shot: Image.Image, target_aspect: float, group: list[dict], source_aspect: float | None = None,
 ) -> dict:
-    """One area's framing in the format being rendered: in the source format, or when the area has its own crop for this
-    format, framed as the source format always was (_frame_group); otherwise derived from the source format's framing
-    (_derive_segment_from_source)."""
-    if CURRENT_FORMAT == SOURCE_FORMAT or resolve_group_own_crop(group, CURRENT_FORMAT):
+    """One area's framing in the format being rendered: derived from the source format's framing
+    (_derive_segment_from_source) when `source_aspect` is given (this format follows the source format's crops) and the
+    area has no crop of its own for this format; otherwise framed on its own, as the source format always is (_frame_group)."""
+    if source_aspect is None or CURRENT_FORMAT == SOURCE_FORMAT or resolve_group_own_crop(group, CURRENT_FORMAT):
         return _frame_group(shot, target_aspect, group, CURRENT_FORMAT)
-    return _derive_segment_from_source(shot, target_aspect, group, source_aspect or target_aspect)
+    return _derive_segment_from_source(shot, target_aspect, group, source_aspect)
 
 
 def _derive_segment_from_source(
@@ -1211,19 +1211,24 @@ def _frame_group(shot: Image.Image, target_aspect: float, group: list[dict], cro
 @dataclass(frozen=True)
 class BeatFraming:
     """What plan_beat_segments needs about the format being rendered and the source format (SOURCE_FORMAT): each one's
-    picture aspect, and the beat's own crop in each (used only by a beat with no highlights)."""
+    picture aspect, the beat's own crop in each (used only by a beat with no highlights), and whether this format follows
+    the source format's crops: only when it is another format showing the same image (a slide or an opening card with
+    its own image per format is framed on its own, since the source format's crops are on a different picture)."""
     target_aspect: float
     source_aspect: float
     beat_crop: dict | None = None
     source_beat_crop: dict | None = None
+    follows_source_format: bool = True
 
     @staticmethod
     def for_beat(beat: dict, captions: bool) -> "BeatFraming":
+        same_image = resolve_beat_screenshot(beat, CURRENT_FORMAT) == resolve_beat_screenshot(beat, SOURCE_FORMAT)
         return BeatFraming(
             target_aspect=content_aspect(CURRENT_FORMAT, captions),
             source_aspect=content_aspect(SOURCE_FORMAT, captions),
             beat_crop=resolve_crop(beat, CURRENT_FORMAT),
             source_beat_crop=resolve_crop(beat, SOURCE_FORMAT),
+            follows_source_format=CURRENT_FORMAT != SOURCE_FORMAT and same_image,
         )
 
 
@@ -1236,7 +1241,7 @@ def _frame_beat_without_highlights(shot: Image.Image, framing: BeatFraming) -> t
     format's crop (its own or the centred default) is; else the centred default."""
     if framing.beat_crop:
         return _crop_rect_of(framing.beat_crop)
-    if CURRENT_FORMAT == SOURCE_FORMAT:
+    if not framing.follows_source_format:
         return compute_focus_crop(shot, framing.target_aspect, None)
     source = (_crop_rect_of(framing.source_beat_crop) if framing.source_beat_crop
               else compute_focus_crop(shot, framing.source_aspect, None))
@@ -1315,8 +1320,29 @@ def plan_beat_segments(shot: Image.Image, framing: BeatFraming, highlights: list
         return [{"kind": "hold", "crop": _frame_beat_without_highlights(shot, framing), "highlights": []}]
 
     # The areas come from the source format in every format (SOURCE_FORMAT), so both say the same lines.
-    groups = group_highlights(shot.size, framing.source_aspect, highlights)
-    return [_build_segment_for_group(shot, framing.target_aspect, group, framing.source_aspect) for group in groups]
+    groups = group_by_source_layout(shot.size, framing.source_aspect, highlights)
+    source_aspect = framing.source_aspect if framing.follows_source_format else None
+    return [_build_segment_for_group(shot, framing.target_aspect, group, source_aspect) for group in groups]
+
+
+def resolve_highlight_for_format(highlight: dict, fmt: str) -> dict:
+    """A highlight as `fmt` shows it: a slide's text box has its own position per format (`layoutByFormat[fmt]`) and its
+    own text-overlay image (`textOverlayFileByFormat[fmt]`); a highlight without them is the same in every format.
+    editor.html's slide layouts must match."""
+    own = dict((highlight.get("layoutByFormat") or {}).get(fmt) or {})
+    overlay = (highlight.get("textOverlayFileByFormat") or {}).get(fmt)
+    if overlay:
+        own["textOverlayFile"] = overlay
+    return {**highlight, **own} if own else highlight
+
+
+def group_by_source_layout(shot_size: tuple[int, int], source_aspect: float, highlights: list[dict]) -> list[list[dict]]:
+    """The areas, grouped as the source format lays the highlights out (a slide's Shorts positions), returned as the
+    format being rendered shows them."""
+    now = [resolve_highlight_for_format(h, CURRENT_FORMAT) for h in highlights]
+    source = [resolve_highlight_for_format(h, SOURCE_FORMAT) for h in highlights]
+    index_of = {id(view): i for i, view in enumerate(source)}
+    return [[now[index_of[id(view)]] for view in group] for group in group_highlights(shot_size, source_aspect, source)]
 
 
 def _load_caption_font(size: int) -> ImageFont.FreeTypeFont:

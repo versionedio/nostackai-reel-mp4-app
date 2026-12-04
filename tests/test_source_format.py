@@ -47,7 +47,7 @@ class RenderingFormat:
 
 def plan(fmt, highlights, beat=None):
     with RenderingFormat(fmt):
-        return asm.plan_beat_segments(SHOT, asm.BeatFraming.for_beat(beat or {}, captions=False), highlights)
+        return asm.plan_beat_segments(SHOT, asm.BeatFraming.for_beat({"screenshot": "shot.png", **(beat or {})}, captions=False), highlights)
 
 
 class SourceFormat(unittest.TestCase):
