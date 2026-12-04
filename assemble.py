@@ -50,12 +50,14 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -94,6 +96,12 @@ CAPTION_AREA_HEIGHT = round(HEIGHT * FORMATS["shorts"]["caption_fraction"])
 # youtube after shorts for the same feature can't silently reuse the other format's wrongly-shaped
 # cropped frames (confirmed this would otherwise collide: both used the same beat-NN-content.png).
 CURRENT_FORMAT = "shorts"
+# The format a video is edited in (owner, 2026-12-03). Its highlights decide the areas (which highlights share a crop,
+# so which narration lines are spoken and how long the video runs) for every format; another format reuses those areas
+# and places each area's frame where the source format's crop is (derive_crop_from_source_crop) unless the area has its
+# own crop for that format. So both formats say the same lines in the same order, and the framing is done once.
+# Mirrors editor.html's SOURCE_FORMAT.
+SOURCE_FORMAT = "shorts"
 FRAME_MARGIN = 40
 BG_COLOR = (13, 17, 23)          # dark slate — neutral, doesn't fight screenshot content
 ACCENT_COLOR = (39, 171, 57)     # nostackai brand green — thin rule between screenshot and caption
@@ -153,6 +161,12 @@ BLANK_CROP_THRESHOLD = 6.0
 # a highlight near an edge stays fully in frame instead of being trimmed off by a centered zoom.
 PUSH_ZOOM_TARGET = 1.15
 
+# Consecutive areas of a beat whose crops are this close (each edge within this fraction of the crop's
+# own width or height) are framed as one steady shot (mark_steady_runs): the later areas reuse the first
+# one's crop exactly and the push-in happens once, so a near-identical crop does not cut back out, shift
+# a pixel and push in again (it read as the picture shaking). editor.html's STEADY_CROP_TOLERANCE must match.
+STEADY_CROP_TOLERANCE = 0.02
+
 # The focus ring is not there when a shot first appears: it fades in this many seconds after the
 # shot loads (capped at half the beat, see ring_reveal_seconds, so it still shows on a short beat)
 # to pull the eye to the highlight. The push-in zoom starts at that same moment, so the motion and
@@ -205,12 +219,11 @@ PAN_ZOOM_OUT_FACTOR = 1.3
 # best-effort centered crop) instead of attempting a pan that provably can't move.
 MIN_PAN_SHRINK_TO_ATTEMPT = 0.85
 
-# A short narration line (e.g. a "pause and look" beat with no click) can produce only ~1.5-2s of
-# audio — too quick for the push-in to read as a deliberate look, more like a blip, and too quick
-# to actually register what's being highlighted before the beat moves on. Floor every beat's
-# on-screen duration here; the audio track itself is padded with silence to match. Longer beats
-# are fine (explicitly confirmed) — err toward giving the zoomed-in interaction time to be read.
-MIN_BEAT_DURATION = 4.5
+# How long an area stays on screen when the editor sets no `minimumSeconds` for it (owner, 2026-12-03: 3 s). A short
+# narration line still gets this much time for the push-in to read as a deliberate look; the audio is padded with silence
+# to match. An area's own `minimumSeconds` replaces this default (it may be shorter or longer). A longer narration always
+# wins, so speech is never cut. editor.html's DEFAULT_MINIMUM_SECONDS must match.
+DEFAULT_MINIMUM_SECONDS = 3.0
 
 # How much bigger a shared union crop is allowed to be than the largest individual highlight's own
 # solo crop before group_highlights refuses to merge them — two highlights can be far enough apart
@@ -572,7 +585,7 @@ def _crops_fit_together(
     exactly so a beat renders the same grouping the editor showed while it was authored."""
     if any(h.get("independent") for h in members):
         return False
-    explicit = [resolve_highlight_crop(h, CURRENT_FORMAT) for h in members]
+    explicit = [resolve_highlight_crop(h, SOURCE_FORMAT) for h in members]
     if any(c is not None for c in explicit):
         first = explicit[0]
         return first is not None and all(c == first for c in explicit)
@@ -1067,6 +1080,17 @@ def resolve_group_zoom_at(group: list[dict], beat: dict) -> float | None:
     return group[0].get("zoomAt")
 
 
+def resolve_group_minimum_seconds(group: list[dict], beat: dict) -> float:
+    """The shortest this group's segment may be, in seconds: its `minimumSeconds` (set in the Reeldesk editor) when that is
+    a positive number, else DEFAULT_MINIMUM_SECONDS. The narration's audio is padded with silence after it ends. A longer
+    narration still wins, so speech is never cut. Mirrors
+    resolve_group_zoom_at (group[0] is the representative; a group with no highlights uses the beat) and editor.html's
+    estimateDuration, so the editor's preview and this render agree on the length."""
+    holder = group[0] if group else beat
+    value = holder.get("minimumSeconds")
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else DEFAULT_MINIMUM_SECONDS
+
+
 def resolve_group_pan_speed(group: list[dict], beat: dict) -> float:
     """Per-highlight multiplier on DEFAULT_PAN_SPEED_FRACTION (default 1.0 = unscaled) — lower
     slows a pan down (more readable, less of the overflow revealed in the same duration), higher
@@ -1085,7 +1109,73 @@ def _pan_is_usable(shot_size: tuple[int, int], pan: tuple) -> bool:
     return not _pan_would_collapse(shot_size, axis, crop_w_i, crop_h_i, start, end, fixed_origin, PAN_ZOOM_OUT_FACTOR)
 
 
-def _build_segment_for_group(shot: Image.Image, target_aspect: float, group: list[dict]) -> dict:
+def content_aspect(fmt: str, captions: bool) -> float:
+    """Width / height of the picture area of `fmt` (the frame less its caption strip when captions are on)."""
+    spec = FORMATS[fmt]
+    height = spec["height"] - round(spec["height"] * spec["caption_fraction"]) if captions else spec["height"]
+    return spec["width"] / height
+
+
+def resolve_group_own_crop(group: list[dict], fmt: str | None) -> dict | None:
+    """The crop every member of `group` shares for `fmt` (the editor's "Custom" crop of the area), or None when they do
+    not all share one. In the source format a merged group's members always share it (_crops_fit_together); in a derived
+    format they share one only when it was set on the area, never by accident. Mirrors editor.html's groupSavedCrop."""
+    if not fmt:
+        return None
+    first = resolve_highlight_crop(group[0], fmt)
+    return first if first is not None and all(resolve_highlight_crop(h, fmt) == first for h in group) else None
+
+
+def derive_crop_from_source_crop(
+    source_crop: tuple[int, int, int, int], target_aspect: float, shot_size: tuple[int, int], focus: dict | None,
+) -> tuple[int, int, int, int]:
+    """A derived format's crop for an area with no crop of its own: the size this format gives the area's highlights
+    (`focus`, their union; _crop_geometry, as its default crop), centred where the source format's crop is centred, then
+    moved only as far as it must to contain the highlights and stay inside the screenshot. So a YouTube frame follows
+    where the Shorts crop was placed while keeping YouTube's own zoom (a 16:9 frame containing a full-height Shorts crop
+    would be the whole screenshot). Rounded half up, as the editor's Math.round. Mirrors editor.html's
+    deriveCropFromSourceCrop."""
+    x0, y0, x1, y1 = source_crop
+    shot_w, shot_h = shot_size
+    crop_w, crop_h, x_lo, x_hi, y_lo, y_hi = _crop_geometry(shot_size, target_aspect, focus)
+    left = _place_crop_edge((x0 + x1) / 2 - crop_w / 2, (x_lo, x_hi) if focus else None, shot_w - crop_w)
+    top = _place_crop_edge((y0 + y1) / 2 - crop_h / 2, (y_lo, y_hi) if focus else None, shot_h - crop_h)
+    return left, top, left + crop_w, top + crop_h
+
+
+def _place_crop_edge(wanted: float, keeps_focus: tuple[float, float] | None, last: float) -> int:
+    """A crop's left (or top) edge: `wanted`, moved into the range that keeps the highlights inside (when there is one
+    that can), then into the screenshot (0..last)."""
+    if keeps_focus and keeps_focus[0] <= keeps_focus[1]:
+        wanted = min(max(wanted, keeps_focus[0]), keeps_focus[1])
+    return math.floor(min(max(wanted, 0), last) + 0.5)
+
+
+def _build_segment_for_group(
+    shot: Image.Image, target_aspect: float, group: list[dict], source_aspect: float | None = None,
+) -> dict:
+    """One area's framing in the format being rendered: in the source format, or when the area has its own crop for this
+    format, framed as the source format always was (_frame_group); otherwise derived from the source format's framing
+    (_derive_segment_from_source)."""
+    if CURRENT_FORMAT == SOURCE_FORMAT or resolve_group_own_crop(group, CURRENT_FORMAT):
+        return _frame_group(shot, target_aspect, group, CURRENT_FORMAT)
+    return _derive_segment_from_source(shot, target_aspect, group, source_aspect or target_aspect)
+
+
+def _derive_segment_from_source(
+    shot: Image.Image, target_aspect: float, group: list[dict], source_aspect: float,
+) -> dict:
+    """A derived format's framing of an area with no crop of its own: placed where the source format's hold crop is
+    (derive_crop_from_source_crop). An area the source format pans across is framed afresh at this format instead
+    (a wider frame often holds it still), as an area with no crop at all."""
+    source = _frame_group(shot, source_aspect, group, SOURCE_FORMAT)
+    if source["kind"] != "hold":
+        return _frame_group(shot, target_aspect, group, None)
+    derived = derive_crop_from_source_crop(source["crop"], target_aspect, shot.size, union_rect(group))
+    return {"kind": "hold", "crop": derived, "highlights": group}
+
+
+def _frame_group(shot: Image.Image, target_aspect: float, group: list[dict], crop_format: str | None) -> dict:
     """Build the (durationless) shape of the segment for one already-merge-tested group of
     highlights — its crop/pan framing, to be rendered at whatever length its own narration ends up
     taking (see resolve_group_narration / build_beat_clip). If its members share an explicit crop
@@ -1097,7 +1187,7 @@ def _build_segment_for_group(shot: Image.Image, target_aspect: float, group: lis
     own auto crop would overflow gets a pan (compute_focus_pan); anything else gets the ordinary auto
     crop around the group's union (compute_focus_crop) — only a group of exactly one highlight can
     ever need a pan, since any accepted merge, by construction, didn't overflow."""
-    explicit = resolve_highlight_crop(group[0], CURRENT_FORMAT)
+    explicit = resolve_group_own_crop(group, crop_format)
     if explicit:
         if len(group) == 1:
             pan = compute_focus_pan(
@@ -1118,9 +1208,88 @@ def _build_segment_for_group(shot: Image.Image, target_aspect: float, group: lis
     return {"kind": "hold", "crop": crop_rect, "highlights": group}
 
 
-def plan_beat_segments(
-    shot: Image.Image, target_aspect: float, highlights: list[dict], beat_crop_override: dict | None,
-) -> list[dict]:
+@dataclass(frozen=True)
+class BeatFraming:
+    """What plan_beat_segments needs about the format being rendered and the source format (SOURCE_FORMAT): each one's
+    picture aspect, and the beat's own crop in each (used only by a beat with no highlights)."""
+    target_aspect: float
+    source_aspect: float
+    beat_crop: dict | None = None
+    source_beat_crop: dict | None = None
+
+    @staticmethod
+    def for_beat(beat: dict, captions: bool) -> "BeatFraming":
+        return BeatFraming(
+            target_aspect=content_aspect(CURRENT_FORMAT, captions),
+            source_aspect=content_aspect(SOURCE_FORMAT, captions),
+            beat_crop=resolve_crop(beat, CURRENT_FORMAT),
+            source_beat_crop=resolve_crop(beat, SOURCE_FORMAT),
+        )
+
+
+def _crop_rect_of(crop: dict) -> tuple[int, int, int, int]:
+    return crop["x"], crop["y"], crop["x"] + crop["width"], crop["y"] + crop["height"]
+
+
+def _frame_beat_without_highlights(shot: Image.Image, framing: BeatFraming) -> tuple[int, int, int, int]:
+    """A beat with no highlights: its own crop for this format; else, in a derived format, centred where the source
+    format's crop (its own or the centred default) is; else the centred default."""
+    if framing.beat_crop:
+        return _crop_rect_of(framing.beat_crop)
+    if CURRENT_FORMAT == SOURCE_FORMAT:
+        return compute_focus_crop(shot, framing.target_aspect, None)
+    source = (_crop_rect_of(framing.source_beat_crop) if framing.source_beat_crop
+              else compute_focus_crop(shot, framing.source_aspect, None))
+    return derive_crop_from_source_crop(source, framing.target_aspect, shot.size, None)
+
+
+def resolve_beat_screenshot(beat: dict, fmt: str) -> str:
+    """The image a beat shows in `fmt`: its `screenshotByFormat[fmt]` when it names one (an opening card's tall
+    layout for Shorts), else its `screenshot`. A named file that is missing is an error, like a missing screenshot.
+    editor.html's beatScreenshotFor must match."""
+    return (beat.get("screenshotByFormat") or {}).get(fmt) or beat["screenshot"]
+
+
+def crops_nearly_same(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    """Whether crop b is within STEADY_CROP_TOLERANCE of crop a on every edge (relative to a's size)."""
+    tol_x = (a[2] - a[0]) * STEADY_CROP_TOLERANCE
+    tol_y = (a[3] - a[1]) * STEADY_CROP_TOLERANCE
+    return (abs(a[0] - b[0]) <= tol_x and abs(a[2] - b[2]) <= tol_x
+            and abs(a[1] - b[1]) <= tol_y and abs(a[3] - b[3]) <= tol_y)
+
+
+def _continues_steady_run(run_start: dict, segment: dict, run_zoom: bool, zoom: bool) -> bool:
+    return (run_start["kind"] == "hold" and segment["kind"] == "hold" and run_zoom == zoom
+            and crops_nearly_same(run_start["crop"], segment["crop"]))
+
+
+def _steady_runs(segments: list[dict], zooms: list[bool]) -> list[list[int]]:
+    """Indexes of consecutive segments that share one steady shot (a run of one is not steady)."""
+    runs: list[list[int]] = []
+    for i, segment in enumerate(segments):
+        if runs and _continues_steady_run(segments[runs[-1][0]], segment, zooms[runs[-1][0]], zooms[i]):
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    return runs
+
+
+def mark_steady_runs(segments: list[dict], zooms: list[bool]) -> list[dict]:
+    """Frames consecutive hold segments with nearly the same crop as one steady shot: each takes the
+    run's first crop, pushes in toward every highlight of the run (`steady_focus_highlights`), and all
+    but the first start already pushed in (`starts_pushed_in`). Other segments are returned as they are."""
+    marked = [dict(segment) for segment in segments]
+    for run in _steady_runs(segments, zooms):
+        if len(run) < 2:
+            continue
+        run_highlights = [h for i in run for h in segments[i]["highlights"]]
+        for position, i in enumerate(run):
+            marked[i].update(crop=segments[run[0]]["crop"], steady_focus_highlights=run_highlights,
+                             starts_pushed_in=position > 0)
+    return marked
+
+
+def plan_beat_segments(shot: Image.Image, framing: BeatFraming, highlights: list[dict]) -> list[dict]:
     """Decompose one beat's visual timeline into a sequence of segments — the primitive behind both
     multi-highlight sequencing and wide-content panning. Each segment is either:
       {"kind": "hold", "crop": (x0,y0,x1,y1), "highlights": [...]}
@@ -1130,7 +1299,7 @@ def plan_beat_segments(
     the same measure-the-real-audio approach a whole beat has always used, just applied per-group
     now instead of assuming one narration covers the whole beat.
 
-    `beat_crop_override` (the beat-level `crop` field) only applies when the beat has no
+    `framing.beat_crop` (the beat-level `crop` field) only applies when the beat has no
     highlights at all — there's nothing else to frame around. Once a beat has highlights, crop
     control belongs to *them* individually (resolve_highlight_crop, checked inside
     _crops_fit_together/_build_segment_for_group): a beat-level override would otherwise force
@@ -1142,18 +1311,12 @@ def plan_beat_segments(
     Highlights that all merge into one non-overflowing group still produce exactly one segment —
     the pre-existing single-clip behavior, unchanged — so the common case has zero regression risk
     from this machinery."""
-    shot_size = shot.size
-
     if not highlights:
-        if beat_crop_override:
-            x0, y0 = beat_crop_override["x"], beat_crop_override["y"]
-            crop_rect = (x0, y0, x0 + beat_crop_override["width"], y0 + beat_crop_override["height"])
-        else:
-            crop_rect = compute_focus_crop(shot, target_aspect, None)
-        return [{"kind": "hold", "crop": crop_rect, "highlights": []}]
+        return [{"kind": "hold", "crop": _frame_beat_without_highlights(shot, framing), "highlights": []}]
 
-    groups = group_highlights(shot_size, target_aspect, highlights)
-    return [_build_segment_for_group(shot, target_aspect, group) for group in groups]
+    # The areas come from the source format in every format (SOURCE_FORMAT), so both say the same lines.
+    groups = group_highlights(shot.size, framing.source_aspect, highlights)
+    return [_build_segment_for_group(shot, framing.target_aspect, group, framing.source_aspect) for group in groups]
 
 
 def _load_caption_font(size: int) -> ImageFont.FreeTypeFont:
@@ -1205,6 +1368,7 @@ def compose_caption(narration: str, out_path: Path) -> None:
 def zoompan_filter(
     content_height: int, total_frames: int, fps: int, zoom_enabled: bool = True,
     zoom_start_seconds: float = 0.0, focus: tuple[float, float] = (0.5, 0.5),
+    starts_pushed_in: bool = False,
 ) -> str:
     # Snap to PUSH_ZOOM_TARGET quickly, then hold — not a slow creep across the whole beat. A zoom
     # still animating throughout the narration keeps the frame in soft-focus/motion the entire
@@ -1230,6 +1394,8 @@ def zoompan_filter(
     ramp_frames = max(1, round(ZOOM_RAMP_SECONDS * fps))
     fx, fy = focus
     z_expr = f"if(lt(on,{start_frame}),1,min({target_zoom},1+({target_zoom - 1.0})*(on-{start_frame})/{ramp_frames}))"
+    if starts_pushed_in:  # a later area of a steady run (mark_steady_runs): already at the run's zoom
+        z_expr = f"{target_zoom}"
     x_expr = f"min(iw-iw/zoom,max(0,{fx:.5f}*iw-iw/zoom/2))"
     y_expr = f"min(ih-ih/zoom,max(0,{fy:.5f}*ih-ih/zoom/2))"
     expr = f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}'"
@@ -1465,7 +1631,7 @@ def _render_segment_clip(
     shot: Image.Image, beat_index: int, seg_index: int, seg_count: int, content_height: int, fps: int,
     frames_dir: Path, audio_dir: Path, clips_dir: Path, captions: bool, segment: dict, narration: str,
     engine: str, voice: str, api_key: str | None, zoom: bool, pan_speed: float, no_audio: bool,
-    shots_dir: Path, fade_in: float | None = None, zoom_at: float | None = None,
+    shots_dir: Path, fade_in: float | None = None, zoom_at: float | None = None, minimum_seconds: float = DEFAULT_MINIMUM_SECONDS,
 ) -> tuple[Path, float]:
     """Render one segment (hold or pan) of a beat's visual timeline — see plan_beat_segments — as a
     complete clip with its own real audio baked in, at whatever length its own narration takes to
@@ -1490,13 +1656,16 @@ def _render_segment_clip(
     # the group's spoken narration happens to run — see required_timed_highlight_duration.
     candidate_members = segment["highlights"] if segment["kind"] == "hold" else [segment["highlight"]]
     timed_highlights = [h for h in candidate_members if is_timed_highlight(h)]
-    min_required_duration = max((required_timed_highlight_duration(h) for h in timed_highlights), default=0.0)
+    min_required_duration = max(
+        max((required_timed_highlight_duration(h) for h in timed_highlights), default=0.0),
+        minimum_seconds,  # the area's minimum length, or the default (resolve_group_minimum_seconds)
+    )
 
     if no_audio:
         # No real narration to measure yet — estimate from word count so the preview's pacing is
         # at least in the right ballpark of what the eventual real audio pass will produce.
         word_count = max(1, len(strip_delivery_tags(narration).split()))
-        duration = max(word_count / (PREVIEW_WORDS_PER_MINUTE / 60), MIN_BEAT_DURATION, min_required_duration)
+        duration = max(word_count / (PREVIEW_WORDS_PER_MINUTE / 60), min_required_duration)
         wav_path = audio_dir / f"beat-{label}-silence.wav"
         run([
             "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
@@ -1504,7 +1673,7 @@ def _render_segment_clip(
         ], f"generate silence (beat {label})")
     else:
         wav_path = synthesize_narration(narration, audio_dir, label, engine, voice, api_key)
-        duration = max(ffprobe_duration(wav_path), MIN_BEAT_DURATION, min_required_duration)
+        duration = max(ffprobe_duration(wav_path), min_required_duration)
     total_frames = max(1, round(duration * fps))
 
     reveal_seconds = ring_reveal_seconds(duration, zoom_at)
@@ -1525,9 +1694,11 @@ def _render_segment_clip(
         # nothing to wait for or aim at, so it starts right away toward the center — unless the
         # crop sets its own moment (zoom_at).
         zoom_start = reveal_seconds if segment["highlights"] or zoom_at is not None else 0.0
+        # A later area of a steady run (mark_steady_runs) keeps the run's zoom and focus: no second push-in.
         video_filter = zoompan_filter(
             content_height, total_frames, fps, zoom, zoom_start,
-            hold_zoom_focus(segment["crop"], segment["highlights"]),
+            hold_zoom_focus(segment["crop"], segment.get("steady_focus_highlights") or segment["highlights"]),
+            segment.get("starts_pushed_in", False),
         )
     else:
         pan = cap_pan_for_duration(segment["pan"], duration, DEFAULT_PAN_SPEED_FRACTION * pan_speed)
@@ -1652,7 +1823,7 @@ def _encode_segment_clip(
 def build_beat_clip(
     feature_dir: Path, beat_index: int, beat: dict,
     engine: str, voice: str, api_key: str | None, fps: int, captions: bool,
-    crop: dict | None, no_audio: bool,
+    no_audio: bool,
 ) -> tuple[Path, str]:
     """Returns (clip_path, spoken_text): spoken_text is every segment's narration in reading order,
     joined — used for write_captions_srt's per-beat SRT cue, since SRT timing stays per-beat (not
@@ -1668,7 +1839,7 @@ def build_beat_clip(
     for d in (frames_dir, audio_dir, clips_dir):
         d.mkdir(exist_ok=True)
 
-    screenshot = beat["screenshot"]
+    screenshot = resolve_beat_screenshot(beat, CURRENT_FORMAT)
     image_path = shots_dir / screenshot
     if not image_path.exists():
         sys.exit(f"Beat {beat_index}: screenshot not found: {image_path}")
@@ -1676,22 +1847,24 @@ def build_beat_clip(
     content_height = HEIGHT - CAPTION_AREA_HEIGHT if captions else HEIGHT
     highlights = resolve_highlights(beat)
     shot = apply_redactions(Image.open(image_path).convert("RGB"), beat.get("redactions"))
-    segments = plan_beat_segments(shot, WIDTH / content_height, highlights, crop)
+    segments = plan_beat_segments(shot, BeatFraming.for_beat(beat, captions), highlights)
     groups = [seg["highlights"] if seg["kind"] == "hold" else [seg["highlight"]] for seg in segments]
     narrations = [resolve_group_narration(g, beat) for g in groups]
     zooms = [resolve_group_zoom(g, beat) for g in groups]
     pan_speeds = [resolve_group_pan_speed(g, beat) for g in groups]
     zoom_ats = [resolve_group_zoom_at(g, beat) for g in groups]
+    segments = mark_steady_runs(segments, zooms)
     fade_ins = [resolve_group_fade_in(g, beat) for g in groups]
+    minimum_seconds = [resolve_group_minimum_seconds(g, beat) for g in groups]
 
     seg_paths = [
         _render_segment_clip(
             shot, beat_index, i, len(segments), content_height, fps, frames_dir, audio_dir, clips_dir,
             captions, seg, narration, engine, voice, api_key, zoom, pan_speed, no_audio,
-            shots_dir, fade_in, zoom_at,
+            shots_dir, fade_in, zoom_at, minimum,
         )[0]
-        for i, (seg, narration, zoom, pan_speed, fade_in, zoom_at)
-        in enumerate(zip(segments, narrations, zooms, pan_speeds, fade_ins, zoom_ats), start=1)
+        for i, (seg, narration, zoom, pan_speed, fade_in, zoom_at, minimum)
+        in enumerate(zip(segments, narrations, zooms, pan_speeds, fade_ins, zoom_ats, minimum_seconds), start=1)
     ]
 
     if len(seg_paths) == 1:
@@ -1823,7 +1996,7 @@ def assemble(
     results = [
         build_beat_clip(
             feature_dir, i, beat, engine, voice, api_key, fps, captions,
-            resolve_crop(beat, CURRENT_FORMAT), no_audio,
+            no_audio,
         )
         for i, beat in enumerate(beats, start=1)
     ]
