@@ -6,6 +6,9 @@
 #     action, with the video's id (the connector's Allowed Repository in Reeldesk's Tenant Settings must be
 #     nostackai-reel-mp4-app, or the dispatch is refused).
 #   - The schedule: every 30 minutes, renders any video still queued (a dispatch that never ran).
+#
+# It runs from dev: dev is this repository's default branch (GitHub runs a schedule only from the default
+# branch), and the automation dispatches it on ref dev.
 #   - By hand: Actions → Render video → Run workflow, with or without a video id.
 #
 # This repository is public, so its run logs are public: the job prints only video ids and

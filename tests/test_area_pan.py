@@ -10,25 +10,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import assemble  # noqa: E402
 
 SHOT = (2000, 1200)
-ASPECT = 9 / 16
-FRAME = {"x": 300, "y": 200, "width": 450, "height": 800}   # the area's own frame (9:16)
+ASPECT = 16 / 9
+FRAME = {"x": 300, "y": 200, "width": 640, "height": 360}   # the area's own frame (16:9)
+# A pan keeps the frame's shape, so its sweep must fit the screenshot at that shape: a highlight a little wider than the
+# frame can be panned; one many times wider is refused by _pan_is_usable (held instead), with or without an area.
 
 
 class AreaPan(unittest.TestCase):
     def test_a_wide_highlight_in_an_area_makes_an_area_pan_starting_on_the_frame(self):
-        fits = {"x": 350, "y": 300, "width": 300, "height": 60}
-        wide = {"x": 320, "y": 600, "width": 1200, "height": 80, "startTime": 2.0, "duration": 3.0}
+        fits = {"x": 350, "y": 250, "width": 300, "height": 60}
+        wide = {"x": 320, "y": 400, "width": 900, "height": 60, "startTime": 2.0, "duration": 3.0}
         seg = assemble._area_pan_for_wide_highlight(SHOT, ASPECT, [fits, wide], FRAME)
         self.assertEqual(seg["kind"], "pan")
         self.assertIs(seg["highlight"], wide)
         self.assertEqual(seg["highlights"], [fits, wide])
         axis, crop_w, crop_h, start, end, fixed = seg["pan"]
-        self.assertEqual((axis, crop_w, crop_h, start, fixed), ("x", 450, 800, 300, 200))
+        self.assertEqual((axis, crop_w, crop_h, start, fixed), ("x", 640, 360, 300, 200))
         self.assertGreater(end, start)
 
     def test_every_highlight_fitting_stays_a_hold(self):
-        a = {"x": 350, "y": 300, "width": 300, "height": 60}
-        b = {"x": 350, "y": 500, "width": 200, "height": 60}
+        a = {"x": 350, "y": 250, "width": 300, "height": 60}
+        b = {"x": 350, "y": 400, "width": 200, "height": 60}
         self.assertIsNone(assemble._area_pan_for_wide_highlight(SHOT, ASPECT, [a, b], FRAME))
 
     def test_the_pan_moves_only_while_the_wide_highlight_shows_then_comes_back(self):
