@@ -142,7 +142,10 @@ HIGHLIGHT_OVERLAY_FILL_ALPHA = 40           # out of 255 — a faint wash, not a
 HIGHLIGHT_OVERLAY_BORDER_ALPHA = 235
 HIGHLIGHT_OVERLAY_BORDER_FRACTION = 0.006   # border width, as a fraction of min(canvas dimensions)
 HIGHLIGHT_OVERLAY_RADIUS_FRACTION = 0.018   # corner radius, same basis
-HIGHLIGHT_OVERLAY_PADDING = 0.08            # extra room around the raw highlight, as a fraction of its own size
+# The ring is drawn exactly on the highlight's box, so what an editor draws is what renders. The breathing room around
+# an element is added once, when the capture writes the box (nostackai-reels replay/lib/capture.ts HIGHLIGHT_PADDING),
+# not here: padding at render time drew rings wider than the editor showed them (2026-12-05).
+HIGHLIGHT_OVERLAY_PADDING = 0.0
 
 # Redaction fill — deliberately the same near-black used elsewhere for a masked field, not pure
 # #000, so it doesn't read as a video/decoding glitch.
@@ -648,9 +651,8 @@ def apply_redactions(shot: Image.Image, redactions: list[dict] | None) -> Image.
 def _ring_box(
     rect: tuple[float, float, float, float], size: tuple[int, int], border: int,
 ) -> list[float] | None:
-    """The padded ring box around `rect`, kept fully inside the frame: a highlight touching (or
-    near) the frame's left/right/top/bottom edge has no room for the padding, and drawing the box
-    past the edge is what cut the ring off there. Pulls the box in by half the border width so the
+    """The ring box around `rect` (padded by HIGHLIGHT_OVERLAY_PADDING, now none), kept fully inside the frame: a
+    highlight touching the frame's edge would otherwise have its ring cut off there. Pulls the box in by half the border width so the
     whole stroke stays visible. None if nothing of the box is left inside the frame."""
     x0, y0, x1, y1 = rect
     pad_x, pad_y = (x1 - x0) * HIGHLIGHT_OVERLAY_PADDING, (y1 - y0) * HIGHLIGHT_OVERLAY_PADDING
