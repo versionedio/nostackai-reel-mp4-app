@@ -159,8 +159,13 @@ def claim(rd: Reeldesk, video: dict, force: bool) -> bool:
     return True
 
 
-def finish(rd: Reeldesk, video_id: str, primary_content_id: str, formats: list[str]) -> None:
-    rd.update_video(video_id, {"render_status": "done", "rendered_at": now_iso(), "video_content_id": primary_content_id})
+def finish(rd: Reeldesk, video_id: str, primary_content_id: str, formats: list[str], board_status: str | None = None) -> None:
+    """Records the render. A card waiting in Rendering moves on to Rendered (the board's next column); a video
+    rendered again from another column (Redo, Done) stays where it is."""
+    fields = {"render_status": "done", "rendered_at": now_iso(), "video_content_id": primary_content_id}
+    if board_status == "rendering":
+        fields["status"] = "rendered"
+    rd.update_video(video_id, fields)
     rd.add_note(video_id, f"Rendered {' and '.join(formats)} with the saved narration.")
 
 
@@ -215,7 +220,7 @@ def render_video(rd: Reeldesk, given_id: str, force: bool = False) -> bool:
                                   "preview and save those lines in the editor, then render again.")
             formats = formats_for(video)
             primary = publish(rd, video, render_formats(project, formats))
-        finish(rd, video_id, primary, formats)
+        finish(rd, video_id, primary, formats, video.get("status"))
         print("  done")
         return True
     except (RenderError, ReeldeskError) as err:

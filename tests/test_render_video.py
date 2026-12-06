@@ -185,6 +185,15 @@ class RenderOne(unittest.TestCase):
         self.assertEqual(rd.updates[-1]["video_content_id"], "new-v1-youtube.mp4")
         self.assertIn("Rendered shorts and youtube", rd.notes[-1])
 
+    def test_a_card_in_rendering_moves_to_rendered_and_others_stay(self):
+        transcript = [{"screenshot": "a.png", "narration": "Hello.", "audio": "audio-1.mp3"}]
+        for status, expected in (("rendering", "rendered"), ("done", None), ("redo", None)):
+            rd = self.fake(transcript, ["audio-1.mp3"])
+            rd.video["status"] = status
+            with mock.patch.object(rv, "render_formats", side_effect=self.fake_render):
+                rv.render_video(rd, "v1")
+            self.assertEqual(rd.updates[-1].get("status"), expected, status)
+
     def test_a_re_render_reuses_the_row_and_removes_the_old_file(self):
         transcript = [{"screenshot": "a.png", "narration": "Hello.", "audio": "audio-1.mp3"}]
         old = {"kind": "video", "id": "f1", "name": "v1-youtube.mp4", "content_id": "old-c", "cdn_url": "o"}
