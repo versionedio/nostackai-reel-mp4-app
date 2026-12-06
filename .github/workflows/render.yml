@@ -1,9 +1,10 @@
 # Renders Reeldesk videos to mp4 and uploads them back to the video.
 #
 # Started three ways:
-#   - Reeldesk: the Render video button and a move to Ready for preview mark a video queued; a
+#   - Reeldesk: the Render video button and a move to Rendering (review approved) mark a video queued; a
 #     nostackai automation then calls this workflow through the GitHub connector's Trigger Workflow
-#     action, with the video's id.
+#     action, with the video's id (the connector's Allowed Repository in Reeldesk's Tenant Settings must be
+#     nostackai-reel-mp4-app, or the dispatch is refused).
 #   - The schedule: every 30 minutes, renders any video still queued (a dispatch that never ran).
 #   - By hand: Actions → Render video → Run workflow, with or without a video id.
 #

@@ -57,5 +57,18 @@ class SavedAudioRender(unittest.TestCase):
         self.assertNotIn(LINES[1], str(err.exception))
 
 
+    def test_a_beat_with_no_narration_renders_silent_for_its_minimum(self):
+        # A silent beat (an opening card, a picture shown without words) needs no saved take: it lasts its minimum, 3 s.
+        Image.new("RGB", (1600, 1000), (30, 30, 30)).save(self.project / "silent.png")
+        transcript = json.loads((self.project / "transcript.json").read_text())
+        transcript.insert(0, {"screenshot": "silent.png", "highlights": [{"x": 100, "y": 100, "width": 400, "height": 200, "narration": "  "}]})
+        (self.project / "transcript.json").write_text(json.dumps(transcript))
+        for line in LINES:
+            self.tone(line)
+        outputs = rv.render_formats(self.project, ["youtube"])
+        duration = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                         "-of", "csv=p=0", str(outputs[0][1])], capture_output=True, text=True).stdout)
+        self.assertGreater(duration, 2.5 + 3.0 - 0.5)
+
 if __name__ == "__main__":
     unittest.main()
