@@ -205,6 +205,9 @@ DEFAULT_PAN_SPEED_FRACTION = 0.14
 # Ken Burns half of the effect, so a viewer reads "camera pulling back while sliding across,"
 # rather than a flat lateral slide at a fixed size. 1.0 would mean no growth at all.
 PAN_ZOOM_OUT_FACTOR = 1.3
+# An area whose own frame holds a highlight too wide for it pans only while that highlight is on screen, then comes back
+# to the area's frame over this many seconds (or what is left of the area, if less). editor.html PAN_RETURN_SECONDS.
+PAN_RETURN_SECONDS = 0.8
 
 # Below this, _compose_kenburns_pan_source's own shrink-to-fit (see its docstring's "reveal less
 # than the ideal, never distort" tradeoff) crushes a pan's real sweep distance down far enough that
@@ -932,10 +935,16 @@ def _pan_would_collapse(
     return shrink < MIN_PAN_SHRINK_TO_ATTEMPT
 
 
+def _pan_source_rect(h: dict, x0: float, y0: float, scale: float) -> tuple[float, float, float, float]:
+    """A highlight's box in the pan source's own pixels."""
+    return ((h["x"] - x0) * scale, (h["y"] - y0) * scale, (h["x"] + h["width"] - x0) * scale, (h["y"] + h["height"] - y0) * scale)
+
+
 def _compose_kenburns_pan_source(
     shot: Image.Image, canvas_width: int, content_height: int, axis: str,
     crop_w_i: int, crop_h_i: int, start: float, end: float, fixed_origin: float,
     zoom_out_factor: float, highlight: dict, out_path: Path,
+    ring_highlights: list[dict] | None = None, placement_out: dict | None = None,
 ) -> tuple[int, int, float, float, float, float, float, float]:
     """Composes the pan-source PNG for a Ken Burns pan: the camera slides from a `crop_w_i x
     crop_h_i` window (start) to one grown by `zoom_out_factor` (end) — see kenburns_pan_filter,
@@ -996,13 +1005,16 @@ def _compose_kenburns_pan_source(
 
     resized.save(out_path)
 
+    if placement_out is not None:
+        placement_out.update(x0=x0, y0=y0, scale=scale, size=resized.size)
+
     # The ring goes in its own layer next to the pan source (same size, so the same pan filter moves
     # both in lockstep) — see highlight_ring_layer. The caller checks hideRing to know whether to use it.
-    if not highlight.get("hideRing"):
-        hx0, hy0 = highlight["x"], highlight["y"]
-        hx1, hy1 = hx0 + highlight["width"], hy0 + highlight["height"]
-        overlay_rect = ((hx0 - x0) * scale, (hy0 - y0) * scale, (hx1 - x0) * scale, (hy1 - y0) * scale)
-        highlight_ring_layer(resized.size, [overlay_rect]).save(ring_layer_path(out_path))
+    # An area pan (ring_highlights) rings every one of its highlights given, in the one layer.
+    ringed = [h for h in ring_highlights if not h.get("hideRing")] if ring_highlights is not None else (
+        [] if highlight.get("hideRing") else [highlight])
+    if ringed:
+        highlight_ring_layer(resized.size, [_pan_source_rect(h, x0, y0, scale) for h in ringed]).save(ring_layer_path(out_path))
 
     base_w, base_h = crop_w_i * scale, crop_h_i * scale
     if axis == "x":
@@ -1015,10 +1027,45 @@ def _compose_kenburns_pan_source(
     return source_w, source_h, cx0, cy0, cx1, cy1, base_w, base_h
 
 
+def pan_window_progress(t: float, window: tuple[float, float, float] | None, duration: float) -> float:
+    """How far along its pan (0..1) the camera is `t` seconds into a segment. With no window, the whole segment
+    (0 → 1). With a window (start, end, back): still before `start`, 0 → 1 over start..end, then 1 → 0 over
+    end..end+back, still after. Every piece is a straight line, so the pan source's containment holds (the swept
+    window is largest at the pieces' ends). editor.html panWindowProgress mirrors it."""
+    if not window:
+        return min(1.0, max(0.0, t / duration)) if duration > 0 else 1.0
+    start, end, back = window
+    rise = min(1.0, max(0.0, (t - start) / (end - start))) if end > start else (1.0 if t >= start else 0.0)
+    fall = min(1.0, max(0.0, (t - end) / back)) if back > 0 else 0.0
+    return rise - fall
+
+
+def _pan_progress_expr(last: int, window_frames: tuple[int, int, int] | None) -> str:
+    """pan_window_progress as an ffmpeg expression in the frame index `on`."""
+    if not window_frames:
+        return f"(on/{last})"
+    start, end, back = window_frames
+    rise = f"max(0,min(1,(on-{start})/{max(end - start, 1)}))"
+    return f"({rise}-max(0,min(1,(on-{end})/{back})))" if back > 0 else f"({rise})"
+
+
+def area_pan_window(duration: float, wide: dict) -> tuple[float, float, float] | None:
+    """The seconds in a segment during which an area pans across its wide highlight `wide`: while that highlight is
+    on screen (its own timing), then back to the area's frame. None when it has no timing of its own: it is on screen
+    for the whole area, so the pan takes the whole area."""
+    if not is_timed_highlight(wide):
+        return None
+    start, fade_in, shown, fade_out = resolve_highlight_timing(wide, duration)
+    end = duration if shown is None else min(duration, start + fade_in + shown)
+    if end <= start:
+        return None
+    return start, end, min(PAN_RETURN_SECONDS, max(0.0, duration - end))
+
+
 def kenburns_pan_filter(
     source_w: int, source_h: int, cx0: float, cy0: float, cx1: float, cy1: float,
     base_w: float, base_h: float, zoom_out_factor: float, total_frames: int, fps: int,
-    final_width: int, final_height: int,
+    final_width: int, final_height: int, window_frames: tuple[int, int, int] | None = None,
 ) -> str:
     """ffmpeg zoompan filter string for a Ken Burns pan: the window starts at base_w x base_h
     centered on (cx0,cy0) and grows linearly to base_w*zoom_out_factor x base_h*zoom_out_factor
@@ -1033,7 +1080,7 @@ def kenburns_pan_filter(
     affine in the frame index)."""
     last = max(total_frames - 1, 1)
     start_zoom = source_w / base_w
-    frac = f"(on/{last})"
+    frac = _pan_progress_expr(last, window_frames)
     z_expr = f"({start_zoom:.6f}/(1+({zoom_out_factor - 1:.6f})*{frac}))"
     cx_expr = f"({cx0:.3f}+({cx1 - cx0:.3f})*{frac})"
     cy_expr = f"({cy0:.3f}+({cy1 - cy0:.3f})*{frac})"
@@ -1188,6 +1235,10 @@ def _frame_group(shot: Image.Image, target_aspect: float, group: list[dict], cro
     crop around the group's union (compute_focus_crop) — only a group of exactly one highlight can
     ever need a pan, since any accepted merge, by construction, didn't overflow."""
     explicit = resolve_group_own_crop(group, crop_format)
+    if explicit and len(group) > 1:
+        area_pan = _area_pan_for_wide_highlight(shot.size, target_aspect, group, explicit)
+        if area_pan:
+            return area_pan
     if explicit:
         if len(group) == 1:
             pan = compute_focus_pan(
@@ -1206,6 +1257,25 @@ def _frame_group(shot: Image.Image, target_aspect: float, group: list[dict], cro
         return {"kind": "pan", "pan": pan, "highlight": group[0]}
     crop_rect = compute_focus_crop(shot, target_aspect, union)
     return {"kind": "hold", "crop": crop_rect, "highlights": group}
+
+
+def _area_pan_for_wide_highlight(shot_size: tuple[int, int], target_aspect: float, group: list[dict], explicit: dict) -> dict | None:
+    """An area with its own frame and several highlights, one of them too wide (or tall) for that frame: a pan that
+    starts on the area's frame (so the camera holds on the area until that highlight shows), slides across the wide
+    highlight while it is on screen, and comes back (area_pan_window). Every highlight of the area keeps its ring, carried
+    by the camera. None when every highlight fits, or the pan would not be usable. editor.html areaPanForWideHighlight."""
+    size = (explicit["width"], explicit["height"])
+    for member in group:
+        pan = compute_focus_pan(shot_size, target_aspect, member, fixed_size=size)
+        if not pan:
+            continue
+        axis, crop_w_i, crop_h_i, _start, end, _fixed = pan
+        start = explicit["x"] if axis == "x" else explicit["y"]
+        fixed_origin = explicit["y"] if axis == "x" else explicit["x"]
+        pan = (axis, crop_w_i, crop_h_i, start, end, fixed_origin)
+        if _pan_is_usable(shot_size, pan):
+            return {"kind": "pan", "pan": pan, "highlight": member, "highlights": list(group)}
+    return None
 
 
 @dataclass(frozen=True)
@@ -1680,18 +1750,21 @@ def _render_segment_clip(
     # Computed up front, before duration is decided, so a highlight that starts late (or fades out
     # slowly) can floor the segment's own length instead of only ever being clamped to fit whatever
     # the group's spoken narration happens to run — see required_timed_highlight_duration.
-    candidate_members = segment["highlights"] if segment["kind"] == "hold" else [segment["highlight"]]
+    candidate_members = segment["highlights"] if segment["kind"] == "hold" else segment.get("highlights") or [segment["highlight"]]
     timed_highlights = [h for h in candidate_members if is_timed_highlight(h)]
     min_required_duration = max(
         max((required_timed_highlight_duration(h) for h in timed_highlights), default=0.0),
         minimum_seconds,  # the area's minimum length, or the default (resolve_group_minimum_seconds)
     )
 
-    if no_audio:
+    # An area with no words to speak (a silent area: the editor says it lasts its minimum, 3 s by default) is silence
+    # for that long; it needs no saved take, so "saved audio only" (--engine saved) must not ask for one.
+    silent_area = not strip_delivery_tags(narration or "").strip()
+    if no_audio or silent_area:
         # No real narration to measure yet — estimate from word count so the preview's pacing is
         # at least in the right ballpark of what the eventual real audio pass will produce.
-        word_count = max(1, len(strip_delivery_tags(narration).split()))
-        duration = max(word_count / (PREVIEW_WORDS_PER_MINUTE / 60), min_required_duration)
+        word_count = len(strip_delivery_tags(narration or "").split())
+        duration = min_required_duration if silent_area else max(max(1, word_count) / (PREVIEW_WORDS_PER_MINUTE / 60), min_required_duration)
         wav_path = audio_dir / f"beat-{label}-silence.wav"
         run([
             "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
@@ -1727,7 +1800,10 @@ def _render_segment_clip(
             segment.get("starts_pushed_in", False),
         )
     else:
-        pan = cap_pan_for_duration(segment["pan"], duration, DEFAULT_PAN_SPEED_FRACTION * pan_speed)
+        area_members = segment.get("highlights")  # an area pan (_area_pan_for_wide_highlight): several highlights
+        window = area_pan_window(duration, segment["highlight"]) if area_members else None
+        moving_seconds = (window[1] - window[0]) if window else duration
+        pan = cap_pan_for_duration(segment["pan"], moving_seconds, DEFAULT_PAN_SPEED_FRACTION * pan_speed)
         axis, crop_w_i, crop_h_i, start, end, fixed_origin = pan
         content_path = frames_dir / f"beat-{label}-{CURRENT_FORMAT}-pan.png"
         # Always on, unlike the hold's push-in (gated by `zoom` — resolve_group_zoom): a pan
@@ -1736,20 +1812,28 @@ def _render_segment_clip(
         # `zoom: false` predates this feature and only ever meant "don't push in on the hold"; it
         # shouldn't silently also flatten an unrelated pan on the same unit.
         zoom_out_factor = PAN_ZOOM_OUT_FACTOR
+        placement: dict = {}
         source_w, source_h, cx0, cy0, cx1, cy1, base_w, base_h = _compose_kenburns_pan_source(
             shot, WIDTH * CONTENT_SUPERSAMPLE, content_height * CONTENT_SUPERSAMPLE, axis,
             crop_w_i, crop_h_i, start, end, fixed_origin, zoom_out_factor,
             segment["highlight"], content_path,
+            ring_highlights=[h for h in area_members if not is_timed_highlight(h)] if area_members else None,
+            placement_out=placement,
         )
+        window_frames = tuple(round(s * fps) for s in window) if window else None
         video_filter = kenburns_pan_filter(
             source_w, source_h, cx0, cy0, cx1, cy1, base_w, base_h, zoom_out_factor,
-            total_frames, fps, WIDTH, content_height,
+            total_frames, fps, WIDTH, content_height, window_frames,
         )
         h0 = segment["highlight"]
         # A pan always has exactly one highlight, already alone in its own ring layer (just written
         # above, by _compose_kenburns_pan_source) — if it's timed, that same file is reused below
         # with its own independent fade instead of the generic shared one.
-        ring_path = None if h0.get("hideRing") or is_timed_highlight(h0) else ring_layer_path(content_path)
+        if area_members:
+            ring_path = ring_layer_path(content_path) if any(
+                not h.get("hideRing") and not is_timed_highlight(h) for h in area_members) else None
+        else:
+            ring_path = None if h0.get("hideRing") or is_timed_highlight(h0) else ring_layer_path(content_path)
 
     if fade_in is not None:
         # The simple whole-content case (resolve_group_fade_in) — a plain fade from black over the
@@ -1774,7 +1858,11 @@ def _render_segment_clip(
         h_start, h_fade_in, h_duration, h_fade_out = resolve_highlight_timing(h, duration)
         h_filter = timed_layer_fade_chain(video_filter, h_start, h_fade_in, h_duration, h_fade_out)
         if not h.get("hideRing"):
-            if segment["kind"] == "pan":
+            if segment["kind"] == "pan" and segment.get("highlights"):
+                # An area pan: each timed highlight gets its own ring layer on the pan source, moved by the same pan.
+                h_ring_path = content_path.with_name(f"{content_path.stem}-ring-t{idx}.png")
+                highlight_ring_layer(placement["size"], [_pan_source_rect(h, placement["x0"], placement["y0"], placement["scale"])]).save(h_ring_path)
+            elif segment["kind"] == "pan":
                 h_ring_path = ring_layer_path(content_path)  # already composed alone, above
             else:
                 h_ring_path = content_path.with_name(f"{content_path.stem}-ring-t{idx}.png")
@@ -1874,7 +1962,8 @@ def build_beat_clip(
     highlights = resolve_highlights(beat)
     shot = apply_redactions(Image.open(image_path).convert("RGB"), beat.get("redactions"))
     segments = plan_beat_segments(shot, BeatFraming.for_beat(beat, captions), highlights)
-    groups = [seg["highlights"] if seg["kind"] == "hold" else [seg["highlight"]] for seg in segments]
+    # An area pan carries its whole area (its first highlight speaks the area's line), a lone pan its one highlight.
+    groups = [seg["highlights"] if seg["kind"] == "hold" else (seg.get("highlights") or [seg["highlight"]]) for seg in segments]
     narrations = [resolve_group_narration(g, beat) for g in groups]
     zooms = [resolve_group_zoom(g, beat) for g in groups]
     pan_speeds = [resolve_group_pan_speed(g, beat) for g in groups]
