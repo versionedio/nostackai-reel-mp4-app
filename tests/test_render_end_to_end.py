@@ -13,6 +13,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import render_video as rv  # noqa: E402
+from background_music import SAMPLE_RATE, read_audio  # noqa: E402
 
 LINES = ["The first beat.", "The second beat, a little longer."]
 
@@ -69,6 +70,10 @@ class SavedAudioRender(unittest.TestCase):
         duration = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                          "-of", "csv=p=0", str(outputs[0][1])], capture_output=True, text=True).stdout)
         self.assertGreater(duration, 2.5 + 3.0 - 0.5)
+        # The music plays through the wordless opening too, quietly.
+        opening = read_audio(outputs[0][1])[SAMPLE_RATE:2 * SAMPLE_RATE]
+        self.assertGreater(abs(opening).max(), 0.0005)
+        self.assertLess(abs(opening).max(), 0.1)
 
 if __name__ == "__main__":
     unittest.main()

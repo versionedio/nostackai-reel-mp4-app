@@ -30,6 +30,7 @@ Pipeline per beat:
      segment, not baked into the cropped/zoomed frame, since Homebrew's standard ffmpeg build
      doesn't compile in freetype/fontconfig support for `drawtext` anyway.
   3. Concatenate every beat's clip into <project_dir>/<project-folder-name>.mp4.
+  4. Mix quiet background music under the narration (background_music.py; --music off for none).
 
 Fails soft: if `say`/ffmpeg/Pillow is missing or a step errors, stops and reports exactly which one
 broke. The screenshots + transcript.json are already a usable deliverable on their own (hand off to
@@ -63,6 +64,8 @@ from pathlib import Path
 import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from background_music import DEFAULT_MUSIC_LEVEL, MUSIC_DB_UNDER_VOICE, add_background_music
 
 # Output format presets. WIDTH/HEIGHT/CAPTION_AREA_HEIGHT/CAPTION_FONT_SIZE below are the *active*
 # format's values — main() overwrites them from FORMATS[args.format] before any rendering happens.
@@ -2088,7 +2091,7 @@ def write_captions_srt(
 def assemble(
     project_dir: str, engine: str, voice: str, api_key: str | None, captions: bool, fps: int,
     no_audio: bool = False, output_suffix: str = "", transition: str = "none",
-    transition_duration: float = 0.4,
+    transition_duration: float = 0.4, music: str = DEFAULT_MUSIC_LEVEL,
 ) -> Path:
     feature_dir = Path(project_dir)
     if not feature_dir.is_dir():
@@ -2137,6 +2140,10 @@ def assemble(
         concatenate_with_transitions(clip_paths, transition, transition_duration, output_path)
 
     if not no_audio:
+        try:
+            add_background_music(output_path, music)
+        except RuntimeError as err:
+            sys.exit(str(err))
         srt_path = feature_dir / f"{feature}{output_suffix}.srt"
         write_captions_srt(
             caption_texts, [ffprobe_duration(p) for p in clip_paths], transition, transition_duration, srt_path,
@@ -2201,6 +2208,10 @@ def main() -> None:
                               "video to blend each beat boundary over --transition-duration seconds.")
     parser.add_argument("--transition-duration", type=float, default=0.4,
                          help="Seconds each cross-fade takes (ignored when --transition is none).")
+    parser.add_argument("--music", choices=list(MUSIC_DB_UNDER_VOICE), default=DEFAULT_MUSIC_LEVEL,
+                         help="Background music under the narration, the same in every video. Default: "
+                              f"{DEFAULT_MUSIC_LEVEL} ({MUSIC_DB_UNDER_VOICE[DEFAULT_MUSIC_LEVEL]:.0f} dB under the "
+                              "voice); off for none. See background_music.py.")
     parser.add_argument("--fps", type=int, default=30)
     args = parser.parse_args()
 
@@ -2259,7 +2270,7 @@ def main() -> None:
 
     output_path = assemble(args.project_dir, args.engine, voice, api_key, args.captions, args.fps,
                             output_suffix=output_suffix, transition=args.transition,
-                            transition_duration=args.transition_duration)
+                            transition_duration=args.transition_duration, music=args.music)
     print(f"Done: {output_path}")
 
 
