@@ -92,6 +92,12 @@ python assemble.py path/to/project --format youtube
 python assemble.py path/to/project --engine gemini
 ```
 
+## Background music
+
+Every narrated video gets quiet music under the voice, made by `background_music.py` (original, so no
+licence is needed). It follows the voice's loudness, so all videos sound the same. The level is `very-light`
+(28 dB under the voice); `python assemble.py <folder> --music light` or `--music off` changes it for one render.
+
 ## Tests
 
 ```bash
